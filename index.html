@@ -990,6 +990,7 @@ function normalizeRemoteRace(remote,existing){
   return{
     raceId:remote.id,
     raceName:remote.race_name,
+    untimedFinish:remote.untimed_finish === true,
     status:
       existing?.status==="running"?"running":
       existing?.status==="paused"?"paused":
@@ -1062,7 +1063,7 @@ async function fetchRaces(showMessage=true){
   setRaceRefreshStatus("Checking the Bridge…");
 
   try{
-    const url=`${SUPABASE_URL}/rest/v1/race_sessions?event_id=eq.${state.eventId}&status=eq.active&select=id,race_name,status,created_at&order=created_at.asc`;
+    const url=`${SUPABASE_URL}/rest/v1/race_sessions?event_id=eq.${state.eventId}&status=eq.active&select=id,race_name,status,created_at,untimed_finish&order=created_at.asc`;
     const response=await fetch(url,{headers:headers(),cache:"no-store"});
     if(!response.ok)throw new Error(`Race refresh failed (${response.status})`);
 
@@ -1073,6 +1074,7 @@ async function fetchRaces(showMessage=true){
     }
 
     state.races=next;
+    state.pendingMessages=state.pendingMessages.filter(message=>!next[message.race_id]?.untimedFinish);
     if(!state.races[state.selectedRaceId]){
       state.selectedRaceId=remote[0]?.id||"";
     }
@@ -1125,6 +1127,7 @@ async function relayFetch(url, options){
 function sendTimerSnapshots(){
   if(state.mode!=="bridge")return;
   for(const race of Object.values(state.races)){
+    if(race.untimedFinish)continue;
     if(state.pendingMessages.some(m=>m.race_id===race.raceId&&m.event_type==="timer_status"))continue;
     queueMessage(race.raceId,"timer_status",{
       state:race.status,
@@ -1139,7 +1142,7 @@ function messageId(type,raceId,finishId=""){
   return`${state.deviceId}:${raceId}:${type}:${finishId||Date.now()}`;
 }
 function queueMessage(raceId,type,payload={}){
-  if(state.mode!=="bridge")return;
+  if(state.mode!=="bridge"||state.races[raceId]?.untimedFinish)return;
   state.pendingMessages.push({
     message_id:messageId(type,raceId,payload.finish_id),
     race_id:raceId,meet_id:state.eventId,connection_token:state.connectionToken,
@@ -1439,6 +1442,7 @@ async function playStartSound(){
 
 function startRace(raceId){
   const race=state.races[raceId];
+  if(race?.untimedFinish)return;
   if(!race||race.status!=="ready")return;
   const requestedAt=Date.now();
   const begin=()=>{
@@ -1471,6 +1475,7 @@ function startRace(raceId){
 }
 function togglePauseRace(raceId){
   const race=state.races[raceId];
+  if(race?.untimedFinish)return;
   if(!race)return;
 
   if(race.status==="running"){
@@ -1512,6 +1517,7 @@ function togglePauseRace(raceId){
 
 function resetPausedRace(raceId){
   const race=state.races[raceId];
+  if(race?.untimedFinish)return;
   if(!race||race.status!=="paused")return;
 
   const finishCount=race.finishes.length;
@@ -1564,6 +1570,7 @@ function fireGunSound(){
 
 function recordFinish(raceId){
   const race=state.races[raceId];
+  if(race?.untimedFinish)return;
   if(!race||race.status!=="running")return;
   const elapsed=Date.now()-race.startEpoch;
   const finish={
@@ -1599,6 +1606,7 @@ function undoFinish(raceId){
 }
 function endRace(raceId){
   const race=state.races[raceId];
+  if(race?.untimedFinish)return;
   if(
     !race
     ||!["running","paused"].includes(race.status)
@@ -1624,6 +1632,7 @@ function endRace(raceId){
 }
 function exportRace(raceId){
   const race=state.races[raceId];
+  if(race?.untimedFinish)return;
   if(!race)return;
   const content=race.finishes.map(f=>`'${f.displayTime}`).join("\r\n");
   const blob=new Blob([content],{type:"text/plain;charset=utf-8"});
@@ -1684,6 +1693,7 @@ function selectRace(raceId){
   render();
 }
 function raceStateText(race){
+  if(race?.untimedFinish)return "Untimed";
   return(
     race.status==="running"?"Running":
     race.status==="paused"?"Paused":
@@ -1717,6 +1727,23 @@ function lapRows(race){
 function renderSelectedRace(){
   const race=selectedRace();
   $("employeeChip").textContent=employeeName?`Employee: ${employeeName}`:"";
+  if(race?.untimedFinish){
+    $("selectedRaceName").textContent=race.raceName;
+    $("selectedRaceState").textContent="Untimed";
+    $("selectedRaceState").className="race-state";
+    $("timer").textContent="—";
+    $("finishCount").textContent="—";
+    $("nextPlace").textContent="—";
+    $("mainButton").textContent="Scan finishes in the Bridge";
+    $("mainButton").className="finish start";
+    $("mainButton").disabled=true;
+    $("undoButton").hidden=true;
+    $("resetButton").hidden=true;
+    $("pauseButton").disabled=true;
+    $("endButton").disabled=true;
+    $("lapList").innerHTML='<div class="empty">Finish places are recorded by bib scan.</div>';
+    return;
+  }
   if(!race){
     $("selectedRaceName").textContent="No race selected";
     $("selectedRaceState").textContent="Waiting";
@@ -1797,7 +1824,7 @@ function renderRaceList(){
     <button class="race-list-button ${race.raceId===state.selectedRaceId?"active":""}" data-race="${race.raceId}">
       <span><span class="race-list-name">${escapeHtml(race.raceName)}</span>
       <span class="race-list-meta">${raceStateText(race)} • ${race.finishes.length} finish${race.finishes.length===1?"":"es"}</span></span>
-      <span class="race-list-time" data-race-time="${race.raceId}">${fmt(raceElapsed(race))}</span>
+      <span class="race-list-time" data-race-time="${race.raceId}">${race.untimedFinish?"—":fmt(raceElapsed(race))}</span>
     </button>
   `).join(""):'<div class="account-card">No active races are available yet.</div>';
   document.querySelectorAll(".race-list-button").forEach(button=>{
@@ -1830,10 +1857,10 @@ function render(){
 }
 function updateTimers(){
   const race=selectedRace();
-  if(race?.status==="running")$("timer").textContent=fmt(Date.now()-race.startEpoch);
+  if(race?.status==="running"&&!race.untimedFinish)$("timer").textContent=fmt(Date.now()-race.startEpoch);
   document.querySelectorAll("[data-race-time]").forEach(node=>{
     const item=state.races[node.dataset.raceTime];
-    if(item)node.textContent=fmt(raceElapsed(item));
+    if(item&&!item.untimedFinish)node.textContent=fmt(raceElapsed(item));
   });
   requestAnimationFrame(updateTimers);
 }

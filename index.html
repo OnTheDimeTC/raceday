@@ -699,9 +699,11 @@ button{touch-action:manipulation}
     <div class="account-card"><div class="account-label">Pairing Code</div><div id="accountCode" class="account-value"></div></div>
     <div class="account-card">
       <div class="account-label">Starting Sound</div>
-      <div class="account-value">Choose what plays when a race starts. The sound does not control the timer.</div>
+      <div class="account-value">Choose a race to set its starting sound on this device.</div>
       <div style="display:grid;gap:10px;margin-top:12px">
-        <select id="startSoundType" style="width:100%;padding:12px;border-radius:10px;border:1px solid #ccc;font-size:16px">
+        <label for="soundRace">Race</label>
+        <select id="soundRace" style="width:100%;padding:12px;border-radius:10px;font-size:16px"></select>
+        <select aria-label="Starting sound" id="startSoundType" style="width:100%;padding:12px;border-radius:10px;border:1px solid #ccc;font-size:16px">
           <option value="gun">Starting Gun</option>
           <option value="file">Custom Audio File (MP3/WAV/etc.)</option>
           <option value="youtube">YouTube Video</option>
@@ -746,11 +748,16 @@ const START_SOUND_STORE="files";
 const START_SOUND_FILE_KEY="starting-sound";
 
 let employeeName="";
-let startSound={type:"gun",url:"",fileName:""};
-try{
-  const saved=JSON.parse(localStorage.getItem(START_SOUND_KEY)||"null");
-  if(saved&&["gun","file","youtube","none"].includes(saved.type)) startSound={...startSound,...saved};
-}catch(_){}
+function raceSoundKey(id){return START_SOUND_KEY+":"+id;}
+function readStartSound(id){
+  for(const key of [raceSoundKey(id),START_SOUND_KEY]){
+    try{
+      const saved=JSON.parse(localStorage.getItem(key));
+      if(saved && ["gun","file","youtube","none"].includes(saved.type))return saved;
+    }catch(_){}
+  }
+  return {type:"gun",url:"",fileName:""};
+}
 let youtubeStartFrame=null;
 let youtubeStartVideoId=null;
 let youtubeStartReady=false;
@@ -1311,27 +1318,27 @@ function openStartSoundDb(){
     req.onerror=()=>reject(req.error);
   });
 }
-async function saveStartSoundFile(file){
+async function saveStartSoundFile(file,key){
   const db=await openStartSoundDb();
   await new Promise((resolve,reject)=>{
     const tx=db.transaction(START_SOUND_STORE,"readwrite");
-    tx.objectStore(START_SOUND_STORE).put(file,START_SOUND_FILE_KEY);
+    tx.objectStore(START_SOUND_STORE).put(file,key);
     tx.oncomplete=resolve;
     tx.onerror=()=>reject(tx.error);
   });
   db.close();
 }
-async function loadStartSoundFile(){
+async function loadStartSoundFile(key){
   const db=await openStartSoundDb();
   const value=await new Promise((resolve,reject)=>{
-    const req=db.transaction(START_SOUND_STORE,"readonly").objectStore(START_SOUND_STORE).get(START_SOUND_FILE_KEY);
+    const req=db.transaction(START_SOUND_STORE,"readonly").objectStore(START_SOUND_STORE).get(key);
     req.onsuccess=()=>resolve(req.result||null);
     req.onerror=()=>reject(req.error);
   });
   db.close();
   return value;
 }
-async function hasStartSoundFile(){try{return !!(await loadStartSoundFile());}catch(_){return false;}}
+
 
 function getYouTubeVideoId(value){
   try{
@@ -1349,20 +1356,25 @@ function getYouTubeVideoId(value){
 }
 
 async function saveStartSoundSettings(){
+  const id=$("soundRace").value;
+  if(!state.races[id])return false;
+  const previous=readStartSound(id);
+  let startSound;
   const type=$("startSoundType")?.value||"gun";
   const url=($("startSoundUrl")?.value||"").trim();
   const file=$("startSoundFile")?.files?.[0]||null;
   if(type==="file"){
     if(file){
-      try{await saveStartSoundFile(file);}catch(_){toast("Could not save that audio file");return false;}
-      startSound={type:"file",url:"",fileName:file.name||"Custom Audio"};
+      const fileKey=raceSoundKey(id)+":audio";
+      try{await saveStartSoundFile(file,fileKey);}catch(_){toast("Could not save that audio file");return false;}
+      startSound={type:"file",url:"",fileKey,fileName:file.name||"Custom Audio"};
       if(customAudioObjectUrl){URL.revokeObjectURL(customAudioObjectUrl);customAudioObjectUrl="";}
       customAudio=null;
-    }else if(!(await hasStartSoundFile())){
-      toast("Choose an MP3, WAV, or other audio file first");
-      return false;
     }else{
-      startSound={...startSound,type:"file",url:""};
+      const fileKey=previous.type==="file" ? (previous.fileKey||START_SOUND_FILE_KEY) : raceSoundKey(id)+":audio";
+      const savedFile=await loadStartSoundFile(fileKey);
+      if(!savedFile){toast("Choose an MP3, WAV, or other audio file first");return false;}
+      startSound={type:"file",fileKey,url:"",fileName:savedFile.name||"Custom Audio"};
     }
   }else if(type==="youtube"){
     if(!url){toast("Paste a YouTube link first");return false;}
@@ -1371,27 +1383,40 @@ async function saveStartSoundSettings(){
   }else{
     startSound={type,url:"",fileName:""};
   }
-  localStorage.setItem(START_SOUND_KEY,JSON.stringify(startSound));
-  updateStartSoundUI();
-  if(startSound.type==="youtube")prepareYouTubeStartSound();
+  localStorage.setItem(raceSoundKey(id),JSON.stringify(startSound));
+  if($("soundRace").value===id)updateStartSoundUI();
   toast("Starting sound saved");
   return true;
 }
 
+function populateSoundRaces(preferred){
+  const picker=$("soundRace"), races=Object.values(state.races);
+  const id=races.some(r=>r.raceId===preferred)?preferred:(selectedRace()?.raceId||races[0]?.raceId||"");
+  const signature=JSON.stringify(races.map(r=>[r.raceId,r.raceName]));
+  if(picker.dataset.signature!==signature){
+    picker.replaceChildren(...races.map(r=>new Option(r.raceName,r.raceId)));
+    picker.dataset.signature=signature;
+  }
+  picker.value=id;
+  for(const control of ["soundRace","startSoundType","saveStartSound","accountGun"])$(control).disabled=!id;
+  if(picker.dataset.editing!==id){picker.dataset.editing=id;updateStartSoundUI();}
+}
 function updateStartSoundUI(){
+  const startSound=readStartSound($("soundRace").value);
   const type=$("startSoundType"),url=$("startSoundUrl"),file=$("startSoundFile"),status=$("startSoundStatus");
   if(!type)return;
   type.value=startSound.type;
+  if(file)file.value="";
   if(url){url.value=startSound.url||"";url.style.display=startSound.type==="youtube"?"block":"none";}
   if(file)file.style.display=startSound.type==="file"?"block":"none";
   if(status){
     const labels={gun:"Starting Gun",file:startSound.fileName?`Custom Audio: ${startSound.fileName}`:"Custom Audio File",youtube:"YouTube Video",none:"No Sound"};
     status.textContent=labels[startSound.type]||"Starting Gun";
   }
-  if(startSound.type==="youtube")prepareYouTubeStartSound();
+  if(startSound.type==="youtube")prepareYouTubeStartSound(startSound);
 }
 
-function prepareYouTubeStartSound(){
+function prepareYouTubeStartSound(startSound){
   const videoId=getYouTubeVideoId(startSound.url),host=$("youtubeStartAudio");
   if(!videoId||!host)return;
   if(youtubeStartFrame&&youtubeStartVideoId===videoId)return;
@@ -1405,10 +1430,10 @@ function prepareYouTubeStartSound(){
   host.appendChild(frame); youtubeStartFrame=frame; youtubeStartVideoId=videoId;
 }
 
-function playYouTubeStartSound(){
+function playYouTubeStartSound(startSound){
   const videoId=getYouTubeVideoId(startSound.url);
   if(!videoId){toast("Invalid YouTube starting sound");return Promise.resolve();}
-  prepareYouTubeStartSound();
+  prepareYouTubeStartSound(startSound);
   if(!youtubeStartFrame){toast("YouTube player is unavailable");return Promise.resolve();}
   try{
     youtubeStartFrame.contentWindow?.postMessage(JSON.stringify({event:"command",func:"seekTo",args:[0,true]}),"https://www.youtube.com");
@@ -1421,8 +1446,8 @@ function playYouTubeStartSound(){
 
 let customAudio=null;
 let customAudioObjectUrl="";
-async function getCustomAudioElement(){
-  const file=await loadStartSoundFile();
+async function getCustomAudioElement(key){
+  const file=await loadStartSoundFile(key);
   if(!file)throw new Error("No custom audio file saved");
   if(!customAudio){customAudio=new Audio();customAudio.preload="auto";customAudio.playsInline=true;}
   if(customAudioObjectUrl)URL.revokeObjectURL(customAudioObjectUrl);
@@ -1431,10 +1456,11 @@ async function getCustomAudioElement(){
   return customAudio;
 }
 
-async function playStartSound(){
+async function playStartSound(id=state.selectedRaceId){
+  const startSound=readStartSound(id);
   if(startSound.type==="none")return;
-  if(startSound.type==="youtube"){await playYouTubeStartSound();return;}
-  const audio=startSound.type==="file"?await getCustomAudioElement():gunAudio;
+  if(startSound.type==="youtube"){await playYouTubeStartSound(startSound);return;}
+  const audio=startSound.type==="file"?await getCustomAudioElement(startSound.fileKey||START_SOUND_FILE_KEY):gunAudio;
   audio.pause();
   try{audio.currentTime=0}catch(_){}
   await audio.play();
@@ -1466,7 +1492,7 @@ function startRace(raceId){
   // Start time is anchored to the button press; sound playback must never
   // delay or block the official timer/relay event.
   try{
-    const promise=playStartSound();
+    const promise=playStartSound(raceId);
     if(promise&&promise.catch)promise.catch(()=>toast("Starting sound could not play"));
   }catch(_){
     toast("Starting sound could not play");
@@ -1832,6 +1858,11 @@ function renderRaceList(){
   });
 }
 function renderAccount(){
+  populateSoundRaces($("soundRace").value);
+  if(!$("accountOverlay").classList.contains("open")){
+    const activeSound=readStartSound(state.selectedRaceId);
+    if(activeSound.type==="youtube")prepareYouTubeStartSound(activeSound);
+  }
   $("accountEmployee").textContent=employeeName||"Not signed in";
   $("accountEvent").textContent=state.eventName||"Not paired";
   $("accountCode").textContent=state.mode==="offline"?"NO BRIDGE":(state.pairingCode||"—");
@@ -1923,21 +1954,21 @@ $("resetButton").addEventListener("click",()=>{
 
 $("raceListButton").addEventListener("click",()=>openOverlay("racesOverlay"));
 $("navRaces").addEventListener("click",()=>openOverlay("racesOverlay"));
-$("navAccount").addEventListener("click",()=>openOverlay("accountOverlay"));
+$("navAccount").addEventListener("click",()=>{populateSoundRaces(state.selectedRaceId);updateStartSoundUI();openOverlay("accountOverlay");});
 $("navExport").addEventListener("click",()=>{
   const race=selectedRace();
   if(race)exportRace(race.raceId);
 });
 $("refreshRacesButton").addEventListener("click",()=>fetchRaces(true).catch(error=>toast(error.message)));
 $("racesPanelRefresh").addEventListener("click",()=>fetchRaces(true).catch(error=>toast(error.message)));
-$("accountGun").addEventListener("click",()=>{const p=playStartSound();if(p&&p.catch)p.catch(()=>toast("Starting sound could not play"));});
+$("accountGun").addEventListener("click",()=>{const p=playStartSound($("soundRace").value);if(p&&p.catch)p.catch(()=>toast("Starting sound could not play"));});
 $("startSoundType")?.addEventListener("change",()=>{
   const type=$("startSoundType").value,url=$("startSoundUrl"),file=$("startSoundFile");
   if(url)url.style.display=type==="youtube"?"block":"none";
   if(file)file.style.display=type==="file"?"block":"none";
 });
 $("saveStartSound")?.addEventListener("click",()=>{saveStartSoundSettings().catch(()=>toast("Could not save starting sound"));});
-updateStartSoundUI();
+$("soundRace").addEventListener("change",()=>populateSoundRaces($("soundRace").value));
 $("accountRefresh").addEventListener("click",()=>fetchRaces(true).catch(error=>toast(error.message)));
 $("accountUnpair").addEventListener("click",unpair);
 $("accountSignOut").addEventListener("click",signOutEmployee);

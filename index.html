@@ -706,7 +706,7 @@ button{touch-action:manipulation}
         <select aria-label="Starting sound" id="startSoundType" style="width:100%;padding:12px;border-radius:10px;border:1px solid #ccc;font-size:16px">
           <option value="gun">Starting Gun</option>
           <option value="file">Custom Audio File (MP3/WAV/etc.)</option>
-          <option value="youtube">YouTube Video</option>
+          <option value="youtube">YouTube Video (may include ads)</option>
           <option value="none">No Sound</option>
         </select>
         <input id="startSoundFile" type="file" accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg" style="display:none;width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid #ccc;font-size:15px;background:#fff">
@@ -853,14 +853,16 @@ function toast(message){
 }
 function onlineStatus(){
   const pending=state.pendingMessages.length;
+  const times=state.pendingMessages.filter(m=>m.event_type==="finish_created").length;
   const node=$("bridgeMiniStatus");
   node.classList.toggle("connected",navigator.onLine&&pending===0&&state.mode==="bridge");
   node.classList.toggle("sending",navigator.onLine&&pending>0);
   $("bridgeMiniText").textContent=
     state.mode==="offline"?"Offline Stopwatch":
     state.mode!=="bridge"?"Not paired":
+    times?`${navigator.onLine?"Sending":"Offline"} · ${times} times pending`:
     !navigator.onLine?"Offline":
-    pending?`${pending} sending`:"Bridge connected";
+    pending?`${pending} sending`:"Relay queue clear";
 }
 async function sha256Hex(value){
   const bytes=new TextEncoder().encode(value);
@@ -1080,8 +1082,17 @@ async function fetchRaces(showMessage=true){
       next[race.id]=normalizeRemoteRace(race,state.races[race.id]);
     }
 
+    // A refresh must not erase local race data or relabel an active timed race.
+    for(const race of Object.values(state.races)){
+      if(race.untimedFinish)continue;
+      const busy=race.status==="running"||race.status==="paused"||
+        state.pendingMessages.some(m=>m.race_id===race.raceId&&m.event_type==="finish_created");
+      if((busy||race.finishes.length)&&(!next[race.raceId]||next[race.raceId].untimedFinish)){
+        next[race.raceId]=race;
+        toast("Race change conflicts with saved times. Check Bridge before continuing.");
+      }
+    }
     state.races=next;
-    state.pendingMessages=state.pendingMessages.filter(message=>!next[message.race_id]?.untimedFinish);
     if(!state.races[state.selectedRaceId]){
       state.selectedRaceId=remote[0]?.id||"";
     }
@@ -1109,6 +1120,9 @@ async function fetchRaces(showMessage=true){
 }
 function unpair(){
   const offline=state.mode==="offline";
+  if(!offline&&state.pendingMessages.some(m=>m.event_type==="finish_created")){
+    toast("Unsent finishes saved. Reconnect before unpairing.");return;
+  }
   if(!confirm(offline?"Exit the offline stopwatch? Local stopwatch times will be removed.":"Unpair this phone from the event? Local race timers and unsent messages will be removed."))return;
   state=blankState();
   saveState();
@@ -1139,6 +1153,8 @@ function sendTimerSnapshots(){
     queueMessage(race.raceId,"timer_status",{
       state:race.status,
       elapsed_ms:raceElapsed(race),
+      captured_count:race.finishes.length,
+      pending_finish_count:state.pendingMessages.filter(m=>m.race_id===race.raceId&&m.event_type==="finish_created").length,
       communication_errors:communicationErrors
     });
   }
@@ -1198,7 +1214,7 @@ async function processQueue(){
   }
 }
 function showPhoneSyncLog(){
-  alert('OTD Timer Webapp 2.5.50.6\nPending: '+state.pendingMessages.length+'\n\n'+
+  alert('OTD Timer Webapp 2.5.50.7\nPending: '+state.pendingMessages.length+'\n\n'+
     (communicationErrors.length?communicationErrors.map(e=>`${e.at}\n${e.operation}\n${e.error}`).join('\n\n'):'No send errors recorded.'));
 }
 async function sendPresence(){
@@ -1460,10 +1476,17 @@ async function playStartSound(id=state.selectedRaceId){
   const startSound=readStartSound(id);
   if(startSound.type==="none")return;
   if(startSound.type==="youtube"){await playYouTubeStartSound(startSound);return;}
-  const audio=startSound.type==="file"?await getCustomAudioElement(startSound.fileKey||START_SOUND_FILE_KEY):gunAudio;
-  audio.pause();
-  try{audio.currentTime=0}catch(_){}
-  await audio.play();
+  try{
+    const audio=startSound.type==="file"?await getCustomAudioElement(startSound.fileKey||START_SOUND_FILE_KEY):gunAudio;
+    audio.pause();
+    try{audio.currentTime=0}catch(_){}
+    await audio.play();
+  }catch(err){
+    if(startSound.type!=="file")throw err;
+    gunAudio.currentTime=0;
+    await gunAudio.play();
+    toast("Custom sound unavailable. Used starting gun.");
+  }
 }
 
 function startRace(raceId){

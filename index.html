@@ -1207,6 +1207,12 @@ async function processQueue(){
       onlineStatus();
     }
   }catch(error){
+    const pending=state.pendingMessages.filter(m=>m.event_type==="finish_created");
+    if(pending.length){
+      for(const item of pending)item.payload.delayed_upload=true;
+      try{saveState()}catch(_){}
+      toast("Time #"+pending[0].payload.finish_number+" · delivery pending. Retrying "+pending.length+" finish(es).");
+    }
     communicationFailure('Webapp to Supabase timer_events',error);
     onlineStatus();
   }finally{
@@ -1214,7 +1220,7 @@ async function processQueue(){
   }
 }
 function showPhoneSyncLog(){
-  alert('OTD Timer Webapp 2.5.50.7\nPending: '+state.pendingMessages.length+'\n\n'+
+  alert('OTD Timer Webapp 2.5.50.8\nPending: '+state.pendingMessages.length+'\n\n'+
     (communicationErrors.length?communicationErrors.map(e=>`${e.at}\n${e.operation}\n${e.error}`).join('\n\n'):'No send errors recorded.'));
 }
 async function sendPresence(){
@@ -1619,8 +1625,8 @@ function fireGunSound(){
 
 function recordFinish(raceId){
   const race=state.races[raceId];
-  if(race?.untimedFinish)return;
-  if(!race||race.status!=="running")return;
+  if(race?.untimedFinish)return toast("Time not recorded · untimed race");
+  if(!race||race.status!=="running")return toast("Time not recorded · timer is not running");
   const elapsed=Date.now()-race.startEpoch;
   const finish={
     finishId:uuid(),finishNumber:race.nextFinishNumber,elapsed,
@@ -1629,16 +1635,25 @@ function recordFinish(raceId){
   race.nextFinishNumber+=1;
   race.finishes.push(finish);
   race.lastElapsed=elapsed;
+  try{
   queueMessage(raceId,"finish_created",{
+    delayed_upload:!navigator.onLine,
     finish_id:finish.finishId,finish_number:finish.finishNumber,
     elapsed_ms:finish.elapsed,display_time:finish.displayTime,
     recorded_at:finish.recordedAt
   });
-  saveState();
+  if(state.mode!=="bridge")saveState();
+  }catch(error){
+    communicationFailure("Finish #"+finish.finishNumber+" save",error);
+    toast("Finish #"+finish.finishNumber+" · "+finish.displayTime+" · save unconfirmed. Keep app open and note time.");
+    if(state.mode==="bridge")processQueue();
+    renderSelectedRace();
+    return;
+  }
   renderSelectedRace();
   renderRaceTabs();
   navigator.vibrate?.(35);
-  toast(`${race.raceName}: finish ${finish.finishNumber}`);
+  toast("#"+finish.finishNumber+" · "+finish.displayTime+" · saved locally"+(state.mode==="bridge"?(navigator.onLine?" · sending":" · offline, queued"):""));
 }
 function undoFinish(raceId){
   const race=state.races[raceId];

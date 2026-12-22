@@ -1,4 +1,4 @@
-const CACHE="otd-timer-health-v1";
+const CACHE="otd-timer-health-v2";
 const CORE=["./","index.html","manifest.webmanifest","icon-180.png","icon-512.png","Starting Pistol Sound Effect.wav"];
 self.addEventListener("install",event=>{
   event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(CORE)));

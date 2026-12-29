@@ -1,4 +1,4 @@
-const CACHE="otd-timer-health-v2";
+const CACHE="otd-timer-delivery-v3";
 const CORE=["./","index.html","manifest.webmanifest","icon-180.png","icon-512.png","Starting Pistol Sound Effect.wav"];
 self.addEventListener("install",event=>{
   event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(CORE)));
@@ -12,6 +12,7 @@ self.addEventListener("activate",event=>{
 });
 self.addEventListener("fetch",event=>{
   const url=new URL(event.request.url);
+  if(event.request.method!=="GET" || url.origin!==self.location.origin)return;
   if(url.hostname.endsWith(".supabase.co")){
     event.respondWith(fetch(event.request));
     return;

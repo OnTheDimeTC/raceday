@@ -1202,7 +1202,7 @@ async function localFlush(){
     for(const f of records()){
       const d=f.delivery;
       if(d.bridge||receipt(d.msg)!==d)continue;
-      if(state.localOnly||!localURL)break;
+      if(state.localOnly||!localURL||state.mode!=='bridge')break;
       if(state.races[d.msg.race_id].fences?.length){lanState='Awaiting correction sync';continue}
       const response=await fetch(localURL+'/finish',{method:'POST',redirect:'error',credentials:'omit',
         headers:{Authorization:'Bearer '+localKey,'Content-Type':'application/json'},
@@ -1280,20 +1280,81 @@ function replay(){
   }
   state.localOnly=false;saveState();probe();localFlush();processQueue();checkCloud();reportDelivery();
 }
+// Only retry addresses covered by this laptop's private HTTPS certificates.
+const hotspotAddresses=Array.from({length:13},(_,i)=>'172.20.10.'+(i+2));
+function bridgeHost(host){
+  return hotspotAddresses.includes(host)||host==='10.0.0.51'||/^otd-[0-9a-f]{16}\.local$/.test(host);
+}
+let pairingRevision=0;
+async function proveBridge(url,key){
+  // Send only a random challenge until this endpoint proves it knows the pairing key.
+  const nonce=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
+  const response=await fetch(url+'/discover',{method:'POST',redirect:'error',credentials:'omit',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({nonce}),signal:AbortSignal.timeout(2100)});
+  if(!response.ok)throw Error('Discovery unavailable');
+  const {proof}=await response.json();
+  if(!/^[0-9a-f]{64}$/.test(proof))throw Error('Invalid response');
+  const bytes=new TextEncoder();
+  const secret=await crypto.subtle.importKey('raw',bytes.encode(key),{name:'HMAC',hash:'SHA-256'},false,['verify']);
+  const signature=Uint8Array.from(proof.match(/../g),s=>parseInt(s,16));
+  if(!await crypto.subtle.verify('HMAC',secret,signature,bytes.encode('otd-discovery-v1:'+nonce)))throw Error('Different Bridge');
+}
+async function heartbeat(url,key,event,token){
+  const running=Object.entries(state.races)
+    .filter(([,r])=>r.status==='running'&&!r.untimedFinish&&r.startEpoch&&!r.fences?.length)
+    .map(([id,r])=>({id,elapsed_ms:Date.now()-r.startEpoch}));
+  const response=await fetch(url+'/health',{method:'POST',redirect:'error',credentials:'omit',
+    headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},
+    body:JSON.stringify({meet_id:event,connection_token:token,running}),signal:AbortSignal.timeout(4500)});
+  if(!response.ok&&response.status!==409)throw Error('Bridge unavailable');
+  return response.ok&&(await response.json()).event===event;
+}
 let probing=false;
 async function probe(){
-  if(!localURL||state.localOnly||probing||state.mode!=='bridge')return;
+  if(!localURL||state.localOnly||probing||state.mode!=='bridge'||!state.eventId||!state.connectionToken)return;
+  const revision=pairingRevision,original=localURL,key=localKey,event=state.eventId,token=state.connectionToken;
+  const current=()=>revision===pairingRevision&&!state.localOnly&&state.mode==='bridge'&&
+    state.eventId===event&&state.connectionToken===token;
   probing=true;
   try{
-    const response=await fetch(localURL+'/health',{method:'POST',redirect:'error',credentials:'omit',
-      headers:{Authorization:'Bearer '+localKey,'Content-Type':'application/json'},
-      body:JSON.stringify({meet_id:state.eventId,connection_token:state.connectionToken,
-        running:Object.entries(state.races).filter(([,r])=>r.status==='running'&&!r.untimedFinish&&r.startEpoch&&!r.fences?.length)
-          .map(([id,r])=>({id,elapsed_ms:Date.now()-r.startEpoch}))}),signal:AbortSignal.timeout(4500)});
-    lanState=response.ok&&(await response.json()).event===state.eventId?'Connected':'Check pairing';
-  }catch{lanState='Unreachable'}
+    try{
+      const ok=await heartbeat(original,key,event,token);
+      if(!current())return;
+      lanState=ok?'Connected':'Check pairing';
+      if(ok||!original.startsWith('https://172.20.10.'))return;
+    }catch{
+      if(!current())return;
+      lanState='Unreachable';
+      if(!original.startsWith('https://172.20.10.'))return;
+    }
+    lanState='Reconnecting';
+    reportDelivery();
+    const candidates=hotspotAddresses.filter(ip=>'https://'+ip+':8443'!==original);
+    // Limit concurrent connections on Safari. Stop as soon as one endpoint proves identity.
+    async function next(){
+      while(current()&&candidates.length){
+        const ip=candidates.shift(),url='https://'+ip+':8443';
+        try{await proveBridge(url,key)}catch{continue}
+        if(!current())return;
+        candidates.length=0;
+        return ip;
+      }
+      throw Error('Unavailable');
+    }
+    const ip=await Promise.any([next(),next(),next(),next()]);
+    if(!current()||!ip)return;
+    const url='https://'+ip+':8443';
+    const valid=await heartbeat(url,key,event,token);
+    if(!current())return;
+    if(!valid){lanState='Check pairing';return}
+    localURL=url;
+    lanState='Connected';
+    try{localStorage.setItem('otdLocal1',JSON.stringify([ip,key]))}catch{}
+    localFlush();
+  }catch{if(current()&&lanState!=='Check pairing')lanState='Unreachable'}
   finally{probing=false;reportDelivery()}
 }
+
 function setupDelivery(){
   $('solo').onclick=()=>{
     if(state.localOnly)return replay();
@@ -1301,7 +1362,8 @@ function setupDelivery(){
   };
   $('retryDelivery').onclick=replay;
   function configure(ip,key){
-    if(!/^(172\.20\.10\.([2-9]|1[0-4])|10\.0\.0\.51)$/.test(ip)||!/^[a-f0-9]{48}$/.test(key))return;
+    if(typeof ip!=='string'||typeof key!=='string'||!bridgeHost(ip)||!/^[a-f0-9]{48}$/.test(key))return;
+    pairingRevision++;
     localURL='https://'+ip+':8443';localKey=key;lanState='Checking '+ip;
     $('lanConnect').textContent='Forget local Bridge';
     reportDelivery();probe();localFlush();
@@ -1316,6 +1378,7 @@ function setupDelivery(){
   }
   $('lanConnect').onclick=()=>{
     if(!localURL)return toast('Scan the private QR in Bridge → Race Health → Pair iPhone');
+    pairingRevision++;
     localURL='';localKey='';lanState='Not configured';localStorage.removeItem('otdLocal1');
     $('lanConnect').textContent='Pairing help';reportDelivery();
   };
@@ -1332,6 +1395,12 @@ function setupDelivery(){
   };
   try{const [ip,key]=JSON.parse(localStorage.getItem('otdLocal1')||'[]');if(ip)configure(ip,key);invite()}catch{lanState='Check pairing'}
   state.pendingMessages.forEach(rememberFinish);
+  function reconnectLocal(){
+    if(localURL&&!state.localOnly&&state.mode==='bridge')probe();
+  }
+  window.addEventListener('online',reconnectLocal);
+  window.addEventListener('pageshow',reconnectLocal);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)reconnectLocal()});
   setInterval(probe,8000);probe();setInterval(localFlush,2500);setInterval(checkCloud,10000);
   reportDelivery();
 }
@@ -1400,7 +1469,7 @@ async function processQueue(){
   }
 }
 function showPhoneSyncLog(){
-  alert('OTD Timer Webapp 2.5.51.0\nPending: '+state.pendingMessages.length+'\n\n'+
+  alert('OTD Timer Webapp 2.5.52.0\nPending: '+state.pendingMessages.length+'\n\n'+
     (communicationErrors.length?communicationErrors.map(e=>`${e.at}\n${e.operation}\n${e.error}`).join('\n\n'):'No send errors recorded.'));
 }
 async function sendPresence(){

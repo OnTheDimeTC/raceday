@@ -567,6 +567,15 @@ button{touch-action:manipulation}
   .footer {height:calc(65px + env(safe-area-inset-bottom, 0px)); grid-template-rows:14px minmax(0,1fr);}
   .app {grid-template-rows:calc(63px + env(safe-area-inset-top,0px)) 38px minmax(0,1fr) calc(65px + env(safe-area-inset-bottom,0px));}
 }
+#scanBridge{background:var(--navy);color:white;border:0;border-radius:10px;padding:12px 16px;font-weight:850}
+#bridgePair{color:var(--navy);background:white;width:min(94vw,450px);border:0;border-radius:16px;padding:18px;max-height:88dvh;overflow:auto}
+#bridgePair::backdrop{background:rgba(4,28,63,.72)}
+#bridgePair p{font-size:1rem;line-height:1.4;margin:12px 0}
+#pairCamera{width:100%;max-height:40dvh;aspect-ratio:1;object-fit:contain;background:var(--navy);border-radius:10px}
+#pairStatus{font-weight:700}
+#pairManual{border-top:1px solid var(--line);margin-top:12px;padding-top:14px}
+#pairManual summary{font-weight:800;cursor:pointer}
+#pairLink{width:100%;font-size:16px;padding:12px;border:1px solid var(--line);border-radius:8px;margin-bottom:10px}
 </style>
 </head>
 <body>
@@ -696,8 +705,9 @@ button{touch-action:manipulation}
     <div class="panel-head"><h1>Timing Menu</h1><button class="close-panel" data-close="accountOverlay">Close</button></div>
     <div class="account-card">
       <b>Bridge delivery</b><p id="receiptStatus" aria-live="polite"></p>
-      <p>Scan the private QR from Race Health on your laptop for hotspot timing. Cloud delivery remains available.</p>
-      <button id="lanConnect">Pairing help</button><button id="solo">Standalone capture</button>
+      <p>Open Race Health → Pair iPhone on your laptop and scan the code here.</p>
+      <button type="button" id="scanBridge">Scan Bridge QR</button>
+      <button id="lanConnect" hidden>Forget local Bridge</button><button id="solo">Standalone capture</button>
       <button id="retryDelivery">Retry delivery</button><button id="saveJournal">Download selected race recovery file</button>
     </div>
     <div class="account-card"><div class="account-label">Employee</div><div id="accountEmployee" class="account-value"></div></div>
@@ -734,6 +744,20 @@ button{touch-action:manipulation}
 <audio id="gunAudio" preload="auto" playsinline src="Starting Pistol Sound Effect.wav"></audio>
 <div id="youtubeStartAudio" style="position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;overflow:hidden;pointer-events:none" aria-hidden="true"></div>
 
+<dialog id="bridgePair" aria-labelledby="pairTitle">
+  <div class="panel-head"><h1 id="pairTitle">Pair local Bridge</h1><button class="close-panel" id="pairClose" type="button">Close</button></div>
+  <p>On the laptop, open <b>Race Health → Pair iPhone</b>. Point this camera at the private QR code.</p>
+  <video id="pairCamera" muted playsinline autoplay aria-label="Bridge QR camera"></video>
+  <p id="pairStatus" role="status"></p>
+  <button type="button" class="close-panel" id="pairRetry" hidden>Retry camera</button>
+  <details id="pairManual">
+    <summary>Paste a private pairing link</summary>
+    <p>Copy the link from the QR code with your phone’s Camera, then paste it here. Keep this link private.</p>
+    <input type="password" id="pairLink" aria-label="Private Bridge link" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Paste Bridge link">
+    <button class="close-panel" type="button" id="pairPaste">Use link</button>
+  </details>
+</dialog>
+<script src="jsqr-1.4.0.js" defer></script>
 <script>
 "use strict";
 
@@ -1365,22 +1389,122 @@ function setupDelivery(){
     if(typeof ip!=='string'||typeof key!=='string'||!bridgeHost(ip)||!/^[a-f0-9]{48}$/.test(key))return;
     pairingRevision++;
     localURL='https://'+ip+':8443';localKey=key;lanState='Checking '+ip;
-    $('lanConnect').textContent='Forget local Bridge';
+    $('lanConnect').hidden=false;
+    $('scanBridge').textContent='Scan new Bridge QR';
     reportDelivery();probe();localFlush();
+  }
+  const dialog=$('bridgePair'),video=$('pairCamera'),status=$('pairStatus'),link=$('pairLink');
+  let cameraRun=0,cameraTick;
+  function stopCamera(){
+    cameraRun++;
+    clearTimeout(cameraTick);
+    video.srcObject?.getTracks().forEach(track=>track.stop());
+    video.srcObject=null;
+    video.hidden=true;
+  }
+  function finishPairing(){
+    stopCamera();
+    link.value='';
+    dialog.close();
+  }
+  function acceptPairing(raw){
+    let url;
+    try{url=new URL(raw.trim())}catch{return false}
+    if(url.origin!==location.origin||url.pathname!=='/raceday/'||url.search||url.username||url.password)return false;
+    const match=/^#bridge=([^,]+),([a-f0-9]{48})$/.exec(url.hash);
+    if(!match||!bridgeHost(match[1]))return false;
+    const [,ip,key]=match;
+    finishPairing();
+    if(!confirm('Pair Timer with '+ip+'? Only accept a code from Race Health on your laptop.'))return true;
+    configure(ip,key);
+    try{localStorage.setItem('otdLocal1',JSON.stringify([ip,key]))}
+    catch{toast('Paired for this session. Allow storage to remember Bridge.');return true}
+    toast(state.localOnly?'Paired. Tap Reconnect delivery to resume.':'Paired. Check for LAN Connected in Timing Menu.');
+    return true;
   }
   function invite(){
     if(!location.hash.startsWith('#bridge='))return;
-    const [ip,key]=location.hash.slice(8).split(',');
+    const raw=location.href;
     history.replaceState(null,'',location.pathname+location.search);
-    if(!confirm('Connect to your Bridge on '+ip+'? Only accept a code you scanned in Race Health.'))return;
-    configure(ip,key);
-    if(localKey===key&&localURL==='https://'+ip+':8443')localStorage.setItem('otdLocal1',JSON.stringify([ip,key]));
+    if(!acceptPairing(raw))toast('Invalid Bridge pairing link');
   }
+  function cameraError(message){
+    stopCamera();
+    status.textContent=message;
+    $('pairRetry').hidden=false;
+    $('pairManual').open=true;
+  }
+  async function startCamera(){
+    stopCamera();
+    const run=cameraRun;
+    $('pairRetry').hidden=true;
+    $('pairManual').open=false;
+    status.textContent='Waiting for camera access…';
+    try{
+      if(typeof window.jsQR!=='function')throw Error('Reader unavailable');
+      const stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'}}});
+      if(run!==cameraRun||!dialog.open){stream.getTracks().forEach(track=>track.stop());return}
+      video.muted=true;
+      video.playsInline=true;
+      video.hidden=false;
+      video.srcObject=stream;
+      await video.play();
+      if(run!==cameraRun)return;
+      status.textContent='Center the entire QR code in the frame.';
+      const canvas=document.createElement('canvas');
+      const ctx=canvas.getContext('2d',{willReadFrequently:true});
+      function scan(){
+        if(run!==cameraRun||!dialog.open)return;
+        try{
+          if(video.readyState>=2&&video.videoWidth&&video.videoHeight){
+            const scale=Math.min(1,800/Math.max(video.videoWidth,video.videoHeight));
+            const width=Math.round(video.videoWidth*scale),height=Math.round(video.videoHeight*scale);
+            if(canvas.width!==width||canvas.height!==height){canvas.width=width;canvas.height=height}
+            ctx.drawImage(video,0,0,width,height);
+            const result=window.jsQR(ctx.getImageData(0,0,width,height).data,width,height,{inversionAttempts:'dontInvert'});
+            if(result){
+              if(acceptPairing(result.data))return;
+              status.textContent='Use the private QR from Race Health → Pair iPhone.';
+            }
+          }
+          cameraTick=setTimeout(scan,240);
+        }catch{cameraError('Couldn’t read the camera. Retry or paste the pairing link.')}
+      }
+      scan();
+    }catch{
+      if(run===cameraRun)cameraError('Camera unavailable. Allow camera access and retry, or paste the link below.');
+    }
+  }
+  $('scanBridge').onclick=()=>{
+    dialog.showModal();
+    startCamera();
+  };
+  $('pairClose').onclick=finishPairing;
+  dialog.addEventListener('cancel',finishPairing);
+  $('pairRetry').onclick=startCamera;
+  $('pairManual').ontoggle=()=>{
+    if($('pairManual').open&&dialog.open&&$('pairRetry').hidden){
+      stopCamera();
+      $('pairRetry').hidden=false;
+      status.textContent='Paste the link below to pair on this device.';
+    }
+  };
+  $('pairPaste').onclick=()=>{
+    const raw=link.value;
+    link.value='';
+    if(!acceptPairing(raw))status.textContent='Invalid link. Copy the complete private QR link from Race Health.';
+  };
+  link.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('pairPaste').click()}};
+  window.addEventListener('pagehide',()=>{if(dialog.open)finishPairing()});
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden&&dialog.open){stopCamera();$('pairRetry').hidden=false;status.textContent='Camera paused. Tap Retry camera to scan.'}
+  });
   $('lanConnect').onclick=()=>{
-    if(!localURL)return toast('Scan the private QR in Bridge → Race Health → Pair iPhone');
+    if(!localURL)return;
     pairingRevision++;
     localURL='';localKey='';lanState='Not configured';localStorage.removeItem('otdLocal1');
-    $('lanConnect').textContent='Pairing help';reportDelivery();
+    $('lanConnect').hidden=true;
+    $('scanBridge').textContent='Scan Bridge QR';reportDelivery();
   };
   window.addEventListener('hashchange',invite);
   $('saveJournal').onclick=()=>{
@@ -1469,7 +1593,7 @@ async function processQueue(){
   }
 }
 function showPhoneSyncLog(){
-  alert('OTD Timer Webapp 2.5.52.0\nPending: '+state.pendingMessages.length+'\n\n'+
+  alert('OTD Timer Webapp 2.5.53.0\nPending: '+state.pendingMessages.length+'\n\n'+
     (communicationErrors.length?communicationErrors.map(e=>`${e.at}\n${e.operation}\n${e.error}`).join('\n\n'):'No send errors recorded.'));
 }
 async function sendPresence(){

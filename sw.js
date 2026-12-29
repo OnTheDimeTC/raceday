@@ -1,5 +1,5 @@
-const CACHE="otd-timer-delivery-v4";
-const CORE=["./","index.html","manifest.webmanifest","icon-180.png","icon-512.png","Starting Pistol Sound Effect.wav"];
+const CACHE="otd-timer-delivery-v5";
+const CORE=["./","jsqr-1.4.0.js","index.html","manifest.webmanifest","icon-180.png","icon-512.png","Starting Pistol Sound Effect.wav"];
 self.addEventListener("install",event=>{
   event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(CORE)));
   self.skipWaiting();

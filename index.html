@@ -1038,7 +1038,7 @@ function normalizeRemoteRace(remote,existing){
     startEpoch:existing?.startEpoch||null,
     lastElapsed:existing?.lastElapsed||0,
     nextFinishNumber:existing?.nextFinishNumber||1,
-    finishes:existing?.finishes||[],fences:existing?.fences||[],
+    finishes:existing?.finishes||[],fences:existing?.fences||[],corrections:existing?.corrections||[],resetMarker:existing?.resetMarker||null,
     remoteStatus:remote.status
   };
 }
@@ -1115,7 +1115,7 @@ async function fetchRaces(showMessage=true){
     // A refresh must not erase local race data or relabel an active timed race.
     for(const race of Object.values(state.races)){
       if(race.untimedFinish)continue;
-      const busy=race.status==="running"||race.status==="paused"||
+      const busy=race.fences?.length||race.status==="running"||race.status==="paused"||
         state.pendingMessages.some(m=>m.race_id===race.raceId&&m.event_type==="finish_created");
       if((busy||race.finishes.length)&&(!next[race.raceId]||next[race.raceId].untimedFinish)){
         next[race.raceId]=race;
@@ -1150,8 +1150,8 @@ async function fetchRaces(showMessage=true){
 }
 function unpair(){
   const offline=state.mode==="offline";
-  if(!offline&&state.pendingMessages.some(m=>m.event_type==="finish_created")){
-    toast("Unsent finishes saved. Reconnect before unpairing.");return;
+  if(!offline&&(state.pendingMessages.some(m=>m.event_type==="finish_created")||Object.values(state.races).some(r=>r.fences?.length))){
+    toast("Pending finishes or corrections saved. Reconnect before unpairing.");return;
   }
   if(!confirm(offline?"Exit the offline stopwatch? Local stopwatch times will be removed.":"Unpair this phone from the event? Local race timers and unsent messages will be removed."))return;
   state=blankState();
@@ -1205,7 +1205,12 @@ function rememberFinish(msg){
     const r=state.races[msg.race_id];
     if(r){
       r.fences??=[];
-      if(!r.fences.includes(msg.message_id))r.fences.push(msg.message_id);
+      if(!r.fences.includes(msg.message_id)){
+        r.fences.push(msg.message_id);
+        r.corrections??=[];
+        r.corrections.push(msg);
+        if(msg.event_type==='timer_reset')r.resetMarker=msg.message_id;
+      }
     }
   }
   if(msg.event_type!=='finish_created')return;
@@ -1215,25 +1220,54 @@ function rememberFinish(msg){
 }
 function reportDelivery(){
   const all=records().map(f=>f.delivery);
+  const corrections=Object.values(state.races).reduce((n,r)=>n+(r.fences?.length||0),0);
   $('receiptStatus').textContent=(state.localOnly?'Standalone':('LAN '+lanState))+' · '+all.length+' tracked · '+all.filter(d=>d.cloud).length+
-    ' uploaded · '+all.filter(d=>d.processed).length+' cloud processed · '+all.filter(d=>d.bridge).length+' Bridge saved · '+all.filter(d=>!d.bridge).length+' awaiting confirmation';
+    ' uploaded · '+all.filter(d=>d.processed).length+' cloud processed · '+all.filter(d=>d.bridge).length+' Bridge saved · '+all.filter(d=>!d.bridge).length+' awaiting confirmation'+(corrections?' · '+corrections+' corrections pending':'');
   $('solo').textContent=state.localOnly?'Reconnect delivery':'Standalone capture';
+}
+function confirmCorrections(race,done){
+  race.fences=race.fences.filter(id=>!done.has(id));
+  race.corrections=(race.corrections||[]).filter(m=>!done.has(m.message_id));
 }
 async function localFlush(){
   if(lanBusy||!localURL||state.localOnly||state.mode!=='bridge')return;
   lanBusy=true;
   try{
+    const revision=pairingRevision;
+    const current=msg=>revision===pairingRevision&&!state.localOnly&&localURL&&state.mode==='bridge'&&
+      state.eventId===msg.meet_id&&state.connectionToken===msg.connection_token;
+    async function deliver(msg){
+      const response=await fetch(localURL+'/finish',{method:'POST',redirect:'error',credentials:'omit',
+        headers:{Authorization:'Bearer '+localKey,'Content-Type':'application/json'},
+        body:JSON.stringify(msg),signal:AbortSignal.timeout(6500)});
+      if(!response.ok||(await response.json()).saved!==msg.message_id)throw Error('unconfirmed');
+    }
+    const blocked=new Set();
+    for(const [rid,race] of Object.entries(state.races)){
+      while(race.fences?.length){
+        const id=race.fences[0];
+        const msg=race.corrections?.find(m=>m.message_id===id)||state.pendingMessages?.find(m=>m.message_id===id);
+        if(!msg||!current(msg)){blocked.add(rid);break}
+        try{await deliver(msg)}catch{blocked.add(rid);break}
+        if(!current(msg))return;
+        // Race refresh may replace the race object while the HTTPS request is in flight.
+        const latest=state.races[rid];
+        if(!latest?.fences?.includes(id))break;
+        confirmCorrections(latest,new Set([id]));
+        saveState();
+        if(latest!==race)break;
+      }
+    }
     for(const f of records()){
       const d=f.delivery;
       if(d.bridge||receipt(d.msg)!==d)continue;
-      if(state.localOnly||!localURL||state.mode!=='bridge')break;
-      if(state.races[d.msg.race_id].fences?.length){lanState='Awaiting correction sync';continue}
-      const response=await fetch(localURL+'/finish',{method:'POST',redirect:'error',credentials:'omit',
-        headers:{Authorization:'Bearer '+localKey,'Content-Type':'application/json'},
-        body:JSON.stringify(d.msg),signal:AbortSignal.timeout(6500)});
-      if(!response.ok||(await response.json()).saved!==d.msg.message_id)throw Error('unconfirmed');
+      if(!current(d.msg))break;
+      if(state.races[d.msg.race_id].fences?.length)continue;
+      await deliver(d.msg);
+      if(!current(d.msg)||receipt(d.msg)!==d)continue;
       d.bridge=true;saveState();lanState='Connected';
     }
+    if(blocked.size)lanState='Retrying correction';
   }catch{lanState='Retrying'}
   finally{lanBusy=false;reportDelivery()}
 }
@@ -1270,7 +1304,7 @@ async function checkCloud(){
       const res=await relayFetch(SUPABASE_URL+'/rest/v1/timer_events?'+params,{headers:headers()});
       if(res.ok){
         const done=new Set((await res.json()).map(row=>row.message_id));
-        race.fences=race.fences.filter(id=>!done.has(id));saveState();
+        confirmCorrections(race,done);saveState();
       }
     }
     const waiting=records().map(f=>f.delivery).filter(d=>d.cloud&&!d.bridge&&(localKey||!d.processed));
@@ -1309,7 +1343,13 @@ const hotspotAddresses=Array.from({length:13},(_,i)=>'172.20.10.'+(i+2));
 function bridgeHost(host){
   return hotspotAddresses.includes(host)||host==='10.0.0.51'||/^otd-[0-9a-f]{16}\.local$/.test(host);
 }
-let pairingRevision=0;
+let pairingRevision=0,knownEndpoints=[];
+function rememberAddress(host,key){
+  // Keep at most one trusted endpoint of each type for this paired laptop.
+  const group=h=>h.endsWith('.local')?'router':hotspotAddresses.includes(h)?'phone':'fixed';
+  knownEndpoints=[host,...knownEndpoints.filter(h=>group(h)!==group(host))];
+  localStorage.setItem('otdLocal1',JSON.stringify(knownEndpoints.length>1?[host,key,knownEndpoints.slice(1)]:[host,key]));
+}
 async function proveBridge(url,key){
   // Send only a random challenge until this endpoint proves it knows the pairing key.
   const nonce=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
@@ -1345,15 +1385,18 @@ async function probe(){
       const ok=await heartbeat(original,key,event,token);
       if(!current())return;
       lanState=ok?'Connected':'Check pairing';
-      if(ok||!original.startsWith('https://172.20.10.'))return;
+      if(ok){localFlush();return}
     }catch{
       if(!current())return;
       lanState='Unreachable';
-      if(!original.startsWith('https://172.20.10.'))return;
+
     }
+    const candidates=[...new Set([...knownEndpoints,...(original.startsWith('https://172.20.10.')||
+      knownEndpoints.some(h=>hotspotAddresses.includes(h))?hotspotAddresses:[])])]
+      .filter(ip=>'https://'+ip+':8443'!==original);
+    if(!candidates.length)return;
     lanState='Reconnecting';
     reportDelivery();
-    const candidates=hotspotAddresses.filter(ip=>'https://'+ip+':8443'!==original);
     // Limit concurrent connections on Safari. Stop as soon as one endpoint proves identity.
     async function next(){
       while(current()&&candidates.length){
@@ -1373,7 +1416,7 @@ async function probe(){
     if(!valid){lanState='Check pairing';return}
     localURL=url;
     lanState='Connected';
-    try{localStorage.setItem('otdLocal1',JSON.stringify([ip,key]))}catch{}
+    try{rememberAddress(ip,key)}catch{}
     localFlush();
   }catch{if(current()&&lanState!=='Check pairing')lanState='Unreachable'}
   finally{probing=false;reportDelivery()}
@@ -1385,9 +1428,10 @@ function setupDelivery(){
     state.localOnly=true;saveState();reportDelivery();
   };
   $('retryDelivery').onclick=replay;
-  function configure(ip,key){
+  function configure(ip,key,others=[]){
     if(typeof ip!=='string'||typeof key!=='string'||!bridgeHost(ip)||!/^[a-f0-9]{48}$/.test(key))return;
     pairingRevision++;
+    knownEndpoints=[ip,...(Array.isArray(others)?others.filter(h=>typeof h==='string'&&bridgeHost(h)).slice(0,2):[])];
     localURL='https://'+ip+':8443';localKey=key;lanState='Checking '+ip;
     $('lanConnect').hidden=false;
     $('scanBridge').textContent='Scan new Bridge QR';
@@ -1416,8 +1460,8 @@ function setupDelivery(){
     const [,ip,key]=match;
     finishPairing();
     if(!confirm('Pair Timer with '+ip+'? Only accept a code from Race Health on your laptop.'))return true;
-    configure(ip,key);
-    try{localStorage.setItem('otdLocal1',JSON.stringify([ip,key]))}
+    configure(ip,key,localKey===key?knownEndpoints:[]);
+    try{rememberAddress(ip,key)}
     catch{toast('Paired for this session. Allow storage to remember Bridge.');return true}
     toast(state.localOnly?'Paired. Tap Reconnect delivery to resume.':'Paired. Check for LAN Connected in Timing Menu.');
     return true;
@@ -1502,7 +1546,7 @@ function setupDelivery(){
   $('lanConnect').onclick=()=>{
     if(!localURL)return;
     pairingRevision++;
-    localURL='';localKey='';lanState='Not configured';localStorage.removeItem('otdLocal1');
+    knownEndpoints=[];localURL='';localKey='';lanState='Not configured';localStorage.removeItem('otdLocal1');
     $('lanConnect').hidden=true;
     $('scanBridge').textContent='Scan Bridge QR';reportDelivery();
   };
@@ -1512,13 +1556,17 @@ function setupDelivery(){
       const {connection_token,...packet}=d.msg;
       return {packet,start:d.start,uploaded:d.cloud,processed:!!d.processed,saved:d.bridge};
     });
-    if(!finishes.length)return toast('No tracked finishes for this race');
+    const corrections=(state.races[state.selectedRaceId]?.corrections||[]).map(({connection_token,...correction})=>correction);
+    if(!finishes.length&&!corrections.length)return toast('No tracked finishes for this race');
     const link=document.createElement('a');
-    link.href=URL.createObjectURL(new Blob([JSON.stringify({version:1,finishes})],{type:'application/json'}));
+    link.href=URL.createObjectURL(new Blob([JSON.stringify({version:1,finishes,corrections})],{type:'application/json'}));
     link.download='timer-recovery-'+state.selectedRaceId+'.json';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),2000);
   };
-  try{const [ip,key]=JSON.parse(localStorage.getItem('otdLocal1')||'[]');if(ip)configure(ip,key);invite()}catch{lanState='Check pairing'}
-  state.pendingMessages.forEach(rememberFinish);
+  try{const [ip,key,others]=JSON.parse(localStorage.getItem('otdLocal1')||'[]');if(ip)configure(ip,key,others);invite()}catch{lanState='Check pairing'}
+  // New controls were saved atomically with their local queue. Reconstruct only legacy fences.
+  for(const msg of state.pendingMessages){
+    if(msg.payload?.delivery_version!==2)rememberFinish(msg);
+  }
   function reconnectLocal(){
     if(localURL&&!state.localOnly&&state.mode==='bridge')probe();
   }
@@ -1534,6 +1582,9 @@ function messageId(type,raceId,finishId=""){
 }
 function queueMessage(raceId,type,payload={}){
   if(state.mode!=="bridge"||state.races[raceId]?.untimedFinish)return;
+  const revision=state.races[raceId]?.resetMarker;
+  if(revision)payload={...payload,after_reset:revision};
+  if(type==='finish_cancelled'||type==='timer_reset')payload={...payload,delivery_version:2};
   state.pendingMessages.push({
     message_id:messageId(type,raceId,type==="timer_reset"?uuid():payload.finish_id),
     race_id:raceId,meet_id:state.eventId,connection_token:state.connectionToken,
@@ -1593,7 +1644,7 @@ async function processQueue(){
   }
 }
 function showPhoneSyncLog(){
-  alert('OTD Timer Webapp 2.5.53.0\nPending: '+state.pendingMessages.length+'\n\n'+
+  alert('OTD Timer Webapp 2.5.54.0\nPending: '+state.pendingMessages.length+'\n\n'+
     (communicationErrors.length?communicationErrors.map(e=>`${e.at}\n${e.operation}\n${e.error}`).join('\n\n'):'No send errors recorded.'));
 }
 async function sendPresence(){

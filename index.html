@@ -1363,15 +1363,51 @@ async function proveBridge(url,key){
   const signature=Uint8Array.from(proof.match(/../g),s=>parseInt(s,16));
   if(!await crypto.subtle.verify('HMAC',secret,signature,bytes.encode('otd-discovery-v1:'+nonce)))throw Error('Different Bridge');
 }
+// The Bridge timestamp was taken during this round trip. Its midpoint estimate
+// and uncertainty are advisory only. Never change the stopwatch to match it.
+let syncSample=null;
+function finishSample(at){
+  const s=syncSample;
+  if(!s||s.event!==state.eventId||s.endpoint!==localURL||s.revision!==pairingRevision)return null;
+  const age=Math.round(performance.now()-s.mono);
+  if(age<0||age>30000||Math.abs(at-s.received-age)>60)return null;
+  return {ticket:s.ticket,sent:s.sent,received:s.received,age};
+}
+// WAN uploads may remain queued for hours after Bridge has saved every finish.
+// Count each finish until Bridge has acknowledged saving it.
+function localCounts(){
+  const counts=[];
+  for(const [id,r] of Object.entries(state.races)){
+    if(r.untimedFinish||!Array.isArray(r.finishes))continue;
+    let waiting=0;
+    for(const finish of r.finishes){
+      const d=finish.delivery;
+      if(!d || d.msg.meet_id!==state.eventId || d.msg.race_id!==id ||
+         d.msg.connection_token!==state.connectionToken || !d.bridge)waiting++;
+    }
+    counts.push([id,r.finishes.length,waiting+(r.fences?.length||0)]);
+  }
+  return counts;
+}
 async function heartbeat(url,key,event,token){
   const running=Object.entries(state.races)
     .filter(([,r])=>r.status==='running'&&!r.untimedFinish&&r.startEpoch&&!r.fences?.length)
     .map(([id,r])=>({id,elapsed_ms:Date.now()-r.startEpoch}));
+  const sent=Date.now(),started=performance.now(),revision=pairingRevision;
   const response=await fetch(url+'/health',{method:'POST',redirect:'error',credentials:'omit',
     headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},
-    body:JSON.stringify({meet_id:event,connection_token:token,running}),signal:AbortSignal.timeout(4500)});
+    body:JSON.stringify({meet_id:event,connection_token:token,running,counts:localCounts()}),signal:AbortSignal.timeout(4500)});
   if(!response.ok&&response.status!==409)throw Error('Bridge unavailable');
-  return response.ok&&(await response.json()).event===event;
+  if(!response.ok)return false;
+  const answer=await response.json();
+  if(answer.event!==event)return false;
+  const received=Date.now(),mono=performance.now(),duration=received-sent;
+  if(revision===pairingRevision&&event===state.eventId&&token===state.connectionToken){
+    syncSample=typeof answer.clock_sample==='string'&&/^[a-f0-9]{24}$/.test(answer.clock_sample)&&
+      Number.isSafeInteger(answer.bridge_ms)&&duration>=0&&duration<=800&&Math.abs(mono-started-duration)<60
+      ?{ticket:answer.clock_sample,sent,received,mono,endpoint:url,event,revision}:null;
+  }
+  return true;
 }
 let probing=false;
 async function probe(){
@@ -1572,8 +1608,8 @@ function setupDelivery(){
   }
   window.addEventListener('online',reconnectLocal);
   window.addEventListener('pageshow',reconnectLocal);
-  document.addEventListener('visibilitychange',()=>{if(!document.hidden)reconnectLocal()});
-  setInterval(probe,8000);probe();setInterval(localFlush,2500);setInterval(checkCloud,10000);
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)syncSample=null;else reconnectLocal()});
+  setInterval(probe,5000);probe();setInterval(localFlush,2500);setInterval(checkCloud,10000);
   reportDelivery();
 }
 
@@ -1644,7 +1680,7 @@ async function processQueue(){
   }
 }
 function showPhoneSyncLog(){
-  alert('OTD Timer Webapp 2.5.54.0\nPending: '+state.pendingMessages.length+'\n\n'+
+  alert('OTD Timer Webapp 2.5.56.0\nPending: '+state.pendingMessages.length+'\n\n'+
     (communicationErrors.length?communicationErrors.map(e=>`${e.at}\n${e.operation}\n${e.error}`).join('\n\n'):'No send errors recorded.'));
 }
 async function sendPresence(){
@@ -2064,7 +2100,8 @@ function recordFinish(raceId){
     delayed_upload:!navigator.onLine,
     finish_id:finish.finishId,finish_number:finish.finishNumber,
     elapsed_ms:finish.elapsed,display_time:finish.displayTime,
-    recorded_at:finish.recordedAt
+    recorded_at:finish.recordedAt,
+    ...(syncSample?{sync_clock:finishSample(Date.parse(finish.recordedAt))}: {})
   });
   if(state.mode!=="bridge")saveState();
   }catch(error){

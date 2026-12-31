@@ -1,5 +1,7 @@
 OTD RACE TIMER — BRIDGE READY v32
 
+Timer 2.5.54.0 requires Bridge 3.0.35 or newer on the race laptop.
+
 This build adds:
 - A meet/race main menu.
 - Pairing by Supabase race code.
